@@ -341,6 +341,30 @@ def get_expiry_from_dom(sb) -> str:
     return None
 
 # 主流程
+def click_button_by_text(sb, texts, timeout=10):
+    """Click first visible enabled button/link whose text contains any of texts."""
+    deadline = time.time() + timeout
+    script = (
+        "var texts = " + repr(list(texts)) + ";"
+        "var els = document.querySelectorAll('button, a, [role=\"button\"]');"
+        "for (var i = 0; i < els.length; i++) {"
+        "  var t = (els[i].innerText || els[i].textContent || '').trim();"
+        "  var r = els[i].getBoundingClientRect();"
+        "  if (!t || r.width === 0 || els[i].disabled) continue;"
+        "  for (var j = 0; j < texts.length; j++) {"
+        "    if (t.toLowerCase().indexOf(texts[j].toLowerCase()) !== -1) {"
+        "      els[i].scrollIntoView({block: 'center'}); els[i].click(); return t;"
+        "    } } }"
+        "return null;"
+    )
+    while time.time() < deadline:
+        clicked = js(sb, script, None)
+        if clicked:
+            print(f"🖱️ 点击按钮: {clicked}")
+            return clicked
+        time.sleep(1)
+    return None
+
 def main():
     print("#" * 25)
     print("   Bot-hosting 自动续期")
@@ -375,11 +399,16 @@ def main():
                 sb.open(f"{BASE_URL}/login")
                 sb.wait_for_ready_state_complete()
                 sb.sleep(3)
-                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
-                sb.sleep(12)  # 等待页面加载
+                # 改版后两步流: 先填邮箱 -> Continue with email -> 再填密码
                 print(f"📧 填写邮箱...")
                 sb.input('input[type="email"]', EMAIL)
                 sb.sleep(1)
+                if not sb.is_element_visible('input[type="password"]'):
+                    click_button_by_text(sb, ["Continue with email", "使用邮箱继续", "继续"])
+                    for _ in range(20):
+                        if sb.is_element_visible('input[type="password"]'):
+                            break
+                        sb.sleep(1)
                 print(f"🔑 填写密码...")
                 sb.input('input[type="password"]', PASSWORD)
                 sb.sleep(3)
@@ -396,7 +425,8 @@ def main():
                 else:
                     print("ℹ️ 未检测到 Turnstile")
                 sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
+                if not click_button_by_text(sb, ["Log in", "Login", "登录", "Continue", "继续"], timeout=5):
+                    sb.click('button[type="submit"]') # 点击登录按钮
                 print("🖱️ 提交登录按钮")
                 sb.sleep(6)  # 等待页面加载
                 sb.wait_for_ready_state_complete()
@@ -417,7 +447,7 @@ def main():
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
-            return
+            sys.exit(1)
 
         # 提取当前到期日期
         sb.sleep(3)
@@ -434,10 +464,13 @@ def main():
         # 寻找外部续期按钮
         outer_renew_selector = None
         countdown_text = None
+        click_button_by_text(sb, ["继续使用免费套餐", "Continue with free", "Stay on free"], timeout=3)
         possible_selectors = [
+            'type:button("续期免费套餐")',
+            'button:contains("续期免费套餐")',
             'type:button("Renew free plan")',
             'button:contains("Renew free plan")',
-            '[class*="btn btn-primary btn-sm"]',
+            'button:contains("Renew")',
         ]
 
         for selector in possible_selectors:
@@ -450,7 +483,7 @@ def main():
                         countdown_text = match.group(1)
                         print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
                         break
-                    elif "Renew" in button_text:
+                    elif "Renew" in button_text or "续期" in button_text:
                         outer_renew_selector = selector
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
@@ -467,7 +500,7 @@ def main():
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
+                sys.exit(1)
 
             # 处理弹窗中的 Turnstile
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
@@ -488,20 +521,25 @@ def main():
             if not turnstile_passed:
                 print("❌ Turnstile 验证最终未通过，脚本退出")
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
-                return
+                sys.exit(1)
 
             # 点击续期按钮
             print("⏳ 等待续期按钮可用并点击...")
             time.sleep(5) 
 
             modal_button_clicked = False
-            try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
+            clicked_text = click_button_by_text(
+                sb, ["续期 4 天", "Renew 4 days", "Renew for 4 days", "确认续期", "Confirm"], timeout=15)
+            if clicked_text:
                 modal_button_clicked = True
                 print("✅ 已点击续期按钮")
-            except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+            else:
+                try:
+                    sb.click('div[role="dialog"] button.btn-primary', timeout=8)
+                    modal_button_clicked = True
+                    print("✅ 已点击续期按钮(旧选择器)")
+                except Exception as e:
+                    print(f"续期按钮点击失败: {e}")
 
             sb.sleep(5)
             sb.refresh()
